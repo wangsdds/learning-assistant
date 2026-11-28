@@ -7,11 +7,11 @@
 
 ## 0. 一句话定位
 
-**当前项目是一个带单轮受限 StudyAgent、RAG 出题和 rubric 批改的学习助手 MVP，不是多轮自主 Agent。**
+**当前项目是一个带 PydanticAI StudyAgent、LangGraph 受控多轮会话、RAG 出题和 rubric 批改的学习助手 MVP；不是开放域自主 Agent，也不是多 Agent 协作。**
 
 面试时不要只说“我做了个 AI Agent”，更稳的说法是：
 
-> 我用 FastAPI 做一个多用户学习助手，先把资料做成分片和 FTS5 检索，再用 PydanticAI 把检索封装成工具：模型在单轮里决定检索词、观察返回片段，最后生成类型化题目草稿。服务端通过 `RunContext` 注入用户和文档归属，用 `output_validator` 校验引用来源，并用 `UsageLimits` 和超时限制步数。用户确认后题目才入库，作答后按 rubric 批改并保存历史。当前是单轮受限 Agent，下一步会用 LangGraph 做多轮学习状态机。
+> 我用 FastAPI 做一个多用户学习助手，先把资料做成分片和 FTS5 检索，再用 PydanticAI 把检索封装成工具：模型在一次请求内决定检索词、观察返回片段，最后生成类型化题目草稿。服务端通过 `RunContext` 注入用户和文档归属，用 `output_validator` 校验引用来源，并用 `UsageLimits` 和超时限制执行。随后用 LangGraph 把草稿、人工确认和修订组织成可暂停、可恢复的会话：`interrupt` 等待 accept / revise / cancel，`AsyncSqliteSaver` 保存 checkpoint。用户确认后题目才入库，作答后按 rubric 批改并保存历史。
 
 这句话包含了：业务、RAG、结构化输出、持久化、AI 批改和下一步边界。
 
@@ -21,11 +21,11 @@
 |---|---|---|
 | 普通 Workflow | 固定步骤，程序决定下一步 | 出题、保存草稿、批改都是固定链路 |
 | RAG | 先检索资料，再把片段放进上下文生成答案 | 资料切片、FTS5 检索、引用片段出题 |
-| Agent | 模型选择工具、观察结果并继续决策，直到停止条件 | 已实现单轮受限 StudyAgent；多轮状态和跨请求恢复尚未实现 |
+| Agent | 模型选择工具、观察结果并继续决策，直到停止条件 | PydanticAI 单次工具循环 + LangGraph 受控多轮会话；流程受状态机和人工确认约束，不是开放域自主规划 |
 
 ### 面试标准回答
 
-> RAG 解决“模型不知道你的私有资料”的问题；Agent 解决“模型如何根据当前状态多步决策”的问题。两者不是一回事。我的项目已经用 PydanticAI 实现单轮工具调用：模型可以决定检索词并读取工具结果，但不能跨请求保存会话状态。下一步才会把“诊断薄弱点 → 选择动作 → 继续出题 → 总结”做成多轮状态机。
+> RAG 解决“模型不知道你的私有资料”的问题；PydanticAI 解决单次请求内的类型化工具调用；LangGraph 解决跨请求的状态、暂停和恢复。我的项目把三者接在一起：StudyAgent 决定检索词并生成草稿，LangGraph 在 review 节点暂停等待人工确认，再按接受、修订或取消继续。当前仍是受控流程，不是“诊断薄弱点 → 自主规划 → 多 Agent 协作”的开放域 Agent。
 
 ## 2. Agent 的核心组成
 
@@ -148,7 +148,7 @@ output_validator 校验 source_chunk_ids
 - `UsageLimits(request_limit=4, tool_calls_limit=6)` 限制模型请求和工具调用，`tool_timeout=20` 防止单个工具调用挂住。
 - 模型只拿到一个只读检索工具，没有写数据库工具；草稿仍需用户确认后走原有入库接口。
 
-边界：这是一次 HTTP 请求内的受限循环，不保存跨请求会话，也没有“诊断薄弱点 → 多轮出题 → 总结”的自主规划。后者留给下一阶段的 LangGraph 状态机。
+边界：PydanticAI 节点仍是一次 HTTP 请求内的受限工具循环；跨请求状态由 LangGraph 状态机补齐，但决策范围仍受后端节点、条件边和人工确认约束，不是开放域自主规划。
 
 ## 4. 文本题批改链路
 
@@ -206,45 +206,40 @@ Pydantic 校验
 - 超时：HTTP 客户端设置连接和总超时，Agent 工具设置 20 秒超时；
 - 外部模型响应不会直接写数据库，先经过 schema 校验。
 
-## 6. 下一步：多轮 Agent 设计
+## 6. 已落地的多轮会话设计
 
-不要一上来做“多 Agent”。先做一个有限轮次、状态可恢复的单 Agent Loop：
+PydanticAI 负责单次请求内的草稿节点，LangGraph 负责跨请求的暂停、恢复和人工确认。
 
-### 建议表结构
+### 表结构
 
 ```text
 study_sessions
-  id / user_id / document_id / goal / status / current_round / created_at
+  id / user_id / document_id / focus / status / step_count / revision_count
+  / draft_json / question_id / error / created_at / updated_at
 
-session_events
-  id / session_id / event_type / payload / created_at
+study_session_events
+  id / session_id / event_type / payload_json / created_at
 ```
 
 ### 状态机
 
 ```text
-created
-  ↓ 检索资料
-diagnosing
-  ↓ 生成第一题
-questioning
-  ↓ 用户提交答案
-grading
-  ↓ 记录薄弱点
-deciding
-  ├─ 未达到目标：生成下一题
-  └─ 达到轮次/目标：总结
-completed
+prepare → draft → review(interrupt)
+                    ├─ accept → save → END
+                    ├─ revise → draft（最多 2 次修订）
+                    ├─ cancel → cancel → END
+                    └─ 超限 → stop → END
 ```
 
-### 第一版限制
+### 当前限制与恢复
 
-- 最多 5 轮；
-- 每轮只能调用“检索、出题、批改、总结”四个工具；
-- 每轮状态落库，刷新页面或重启服务后可以继续；
-- 每次模型调用都记录输入摘要、输出、耗时和错误；
-- 达到轮次上限必须停止，不能无限自循环；
-- 最终输出薄弱点、已掌握点和下一步建议。
+- 最多 3 次生成、2 次修订；达到上限后停止，不能无限循环；
+- `review` 节点用 `interrupt` 暂停，路由用 `Command(resume={action, feedback})` 恢复；
+- `AsyncSqliteSaver` 保存 thread checkpoint，跨请求或重启后仍可继续；
+- 图状态只放可序列化的 `session_id`、草稿、来源和计数，不放 SQLAlchemy Session 或 ORM 对象；
+- `thread_id` 由服务端用会话 ID 生成，客户端不能指定；跨用户统一 404，重复恢复或非法状态返回 409；
+- 接受后写入正式 `question`，修订带反馈重新生成，取消不保存题目；
+- 测试使用内存 checkpointer 和临时 SQLite checkpointer，覆盖跨连接恢复、修订上限和越权。
 
 ### 如何评估
 
@@ -341,7 +336,7 @@ curl /health + 打开 /ui/ 验证
 
 ### Q1：你的项目是 Agent 吗？
 
-> 是单轮受限 Agent，不是多轮自主 Agent。PydanticAI 的模型可以在一次请求内决定检索词、调用只读 `search_documents` 工具、观察结果并返回类型化草稿；服务端用 `RunContext` 注入权限，用 `output_validator` 校验来源，用 `UsageLimits` 限制请求和工具次数。它还缺少跨请求状态、多轮规划和跨会话恢复，下一步会用 `study_sessions` 和 `session_events` 做最多 5 轮的状态机。
+> 是受控多轮 Agent，不是开放域自主 Agent。PydanticAI 的模型可以在一次请求内决定检索词、调用只读 `search_documents` 工具、观察结果并返回类型化草稿；服务端用 `RunContext` 注入权限，用 `output_validator` 校验来源，用 `UsageLimits` 限制请求和工具次数。LangGraph 用 `StateGraph` 把 prepare、draft、review 串起来，`interrupt` 等待人工确认，`AsyncSqliteSaver` 持久化 checkpoint；业务状态和事件另存 `study_sessions` / `study_session_events`。
 
 ### Q2：RAG 怎么减少幻觉？
 
@@ -373,11 +368,11 @@ curl /health + 打开 /ui/ 验证
 
 ### Q9：怎么证明测试不是摆设？
 
-> 56 个测试覆盖认证、跨用户 404、输入校验、级联删除、检索隔离、StudyAgent 工具轨迹、非法来源重试、草稿来源校验、批改落库和完整闭环。普通模型调用用 Fake LLM，Agent 用 PydanticAI `FunctionModel` 精确控制工具调用和输出，不依赖外部网络，保证可重复。
+> 64 个测试覆盖认证、跨用户 404、输入校验、级联删除、检索隔离、StudyAgent 工具轨迹、非法来源重试、LangGraph 暂停/恢复、接受/修订/取消、修订上限、跨 SQLite 连接恢复、草稿来源校验、批改落库和完整闭环。普通模型调用用 Fake LLM，Agent 用 PydanticAI `FunctionModel` 精确控制工具调用和输出，LangGraph 使用内存或临时 SQLite checkpointer，不依赖外部网络，保证可重复。
 
 ### Q10：下一步最难的是什么？
 
-> 不是再调一次模型，而是会话状态设计、有限轮次控制、工具失败恢复、上下文压缩和效果评估。没有这些，所谓 Agent 只是一个会循环调 API 的脚本。
+> 不是再调一次模型，而是评估集、工具失败恢复、上下文压缩、成本控制和真实用户反馈。状态机只解决“能暂停、能恢复”，还不能证明 Agent 在真实任务上可靠。
 
 ## 9. 明天（2026-11-18）项目线安排
 

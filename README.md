@@ -2,7 +2,7 @@
 
 > 一个多用户的学习计划 / 资料 / 检索 / 出题 / 答题应用。FastAPI + SQLAlchemy 2.0 + Alembic + SQLite FTS5，可接入 DeepSeek 或 OpenAI 兼容模型。
 
-`Python 3.13` · `FastAPI` · `SQLAlchemy 2.0` · `Alembic` · `JWT` · `FTS5` · `PydanticAI` · `56 tests passed`
+`Python 3.13` · `FastAPI` · `SQLAlchemy 2.0` · `Alembic` · `JWT` · `FTS5` · `PydanticAI` · `LangGraph` · `64 tests passed`
 
 ---
 
@@ -13,6 +13,7 @@
 - 每个用户有自己的资料、题目、答题记录和计划，互相看不到
 - 资料自动切片并用 SQLite FTS5 检索，模型可以根据引用片段生成结构化题目草稿
 - 基于 PydanticAI 的受限 StudyAgent 会自主调用检索工具，服务端再校验来源、步数和工具调用上限
+- 基于 LangGraph 的学习会话可暂停等待确认、修订或取消，并通过 SQLite checkpoint 跨请求恢复
 - 整数题服务端精确判分；文本题按 rubric 调用模型批改，返回分数、命中点和遗漏点
 - 有测试、有迁移、有性能实测，不是只能跑一遍的 demo
 
@@ -28,6 +29,7 @@
 | 检索 | 资料自动切片；SQLite FTS5 检索，短查询自动回退到词项匹配 |
 | 智能出题 | 检索相关片段，调用 DeepSeek / OpenAI 兼容模型返回题目、答案、rubric 和引用来源；草稿可一键入库 |
 | StudyAgent | 使用 PydanticAI 将 `search_documents` 注册为工具；通过 `RunContext` 注入用户和文档归属，结构化输出后校验引用来源，并限制请求步数、工具次数和超时 |
+| 多轮会话 | 用 LangGraph `StateGraph` 编排检索、出题、人工确认和入库；`interrupt` 暂停等待用户决定，SQLite checkpointer 保存 thread 状态，最多 3 次草稿、2 次修订 |
 | 自动批改 | 按参考答案和 rubric 评分，返回 0-100 分、命中要点、遗漏要点和改进建议，并持久化到作答记录 |
 | 隔离 | 所有业务查询都带 `user_id`，跨用户访问统一返回 404 |
 
@@ -41,6 +43,7 @@
 - **测试**：pytest + FastAPI TestClient，内存 SQLite
 - **检索**：SQLite FTS5（trigram）+ 词项回退
 - **Agent**：PydanticAI 2.75，类型化依赖、函数工具、结构化输出和 `output_validator`
+- **Agent 编排**：LangGraph 1.2.24、`StateGraph`、`interrupt`、`Command(resume)`、`AsyncSqliteSaver`
 - **模型**：DeepSeek / OpenAI 兼容 Chat Completions，服务端环境变量配置
 
 ## 架构
@@ -49,14 +52,15 @@
 app/
 ├── main.py          # 入口：挂路由、Swagger、/health
 ├── db.py            # engine / Base / Session，SQLite 外键 PRAGMA
-├── models.py        # 7 张表的 ORM 模型
+├── models.py        # 9 张业务表的 ORM 模型
 ├── schemas.py       # Pydantic 请求/响应模型
 ├── security.py      # JWT 签发与校验、get_current_user
 ├── chunking.py      # 资料切片
 ├── retrieval.py     # FTS5 索引、检索与回退
 ├── llm.py           # DeepSeek / OpenAI 兼容出题客户端
 ├── study_agent.py   # PydanticAI Agent、检索工具、依赖注入和来源校验
-└── routers/         # users / documents / questions / answers / plan_days / rag / study_agent
+├── study_workflow.py # LangGraph 状态机、SQLite checkpointer 和会话恢复
+└── routers/         # users / documents / questions / answers / plan_days / rag / study_agent / study_sessions
 ```
 
 请求链路：
@@ -64,20 +68,24 @@ app/
 ```
 HTTP → APIRouter → Depends(get_current_user) → SQLAlchemy Session → SQLite / PostgreSQL
                                                      └── StudyAgent → search_documents（仅当前用户、当前文档）
+                                                     └── LangGraph → prepare → draft → interrupt → accept/revise/cancel
 ```
 
-## 数据模型（7 张表）
+## 数据模型（9 张表）
 
 ```
 users ──< plan_days ──< newplan
   └──< documents ──< document_chunks
-          └──< question ──< answer
+          ├──< question ──< answer
+          └──< study_sessions ──< study_session_events
+                   └──> question（确认后关联正式题）
 ```
 
-- 所有外键带 `ondelete="CASCADE"`，删除用户时关联数据在**一个事务**里归零
+- 业务外键使用 `CASCADE`；会话指向已保存正式题时使用 `SET NULL`，删除题目不会反向删除会话
 - SQLite 默认不检查外键，`db.py` 在每个连接上执行 `PRAGMA foreign_keys=ON`
 - `documents` 上有 CHECK 约束：文件和网址至少填一个
 - `document_chunks` 保存资料切片，由 FTS5 触发器同步全文索引
+- LangGraph checkpoint 默认与业务库同目录，可用 `STUDY_CHECKPOINT_DB` 单独指定
 
 ## 快速开始
 
@@ -147,6 +155,10 @@ GET  /documents/{id}/search?q=回表
   → 返回相关片段
 POST /documents/{id}/study-agent
   → Agent 自主调用 search_documents，返回带来源校验和运行指标的草稿
+POST /documents/{id}/study-sessions
+  → LangGraph 生成草稿并停在 interrupt，状态为 waiting_user
+POST /study-sessions/{id}/resume
+  → accept 入库 / revise 带反馈重生成 / cancel 结束；checkpoint 支持跨请求恢复
 POST /documents/{id}/generate-question
   → 返回题目、答案、rubric、难度和引用来源
 POST /documents/{id}/questions/from-draft
@@ -157,7 +169,7 @@ POST /questions/{id}/answers/grade
 
 模型生成结果先作为草稿展示，用户确认后再写入 `question` 表。参考答案和 rubric 不会通过题目列表接口返回；批改结果的命中点、遗漏点和反馈会随作答记录保存。
 
-## API 概览（19 个路径 / 23 个操作）
+## API 概览（22 个路径 / 27 个操作）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -173,6 +185,10 @@ POST /questions/{id}/answers/grade
 | GET | `/documents/{document_id}/search` | 在本人资料中检索相关片段 |
 | POST | `/documents/{document_id}/generate-question` | 检索并生成结构化题目草稿 |
 | POST | `/documents/{document_id}/study-agent` | PydanticAI Agent 检索并生成受来源约束的题目草稿 |
+| POST | `/documents/{document_id}/study-sessions` | 创建 LangGraph 学习会话并停在人工确认 |
+| GET | `/documents/{document_id}/study-sessions` | 某份资料的会话列表 |
+| GET | `/study-sessions/{session_id}` | 查询会话状态、草稿、来源和错误 |
+| POST | `/study-sessions/{session_id}/resume` | 接受、修订或取消会话 |
 | POST | `/documents/{document_id}/questions` | 给资料建题 |
 | POST | `/documents/{document_id}/questions/from-draft` | 保存 AI 草稿为正式文本题 |
 | GET | `/documents/{document_id}/questions` | 资料的题目列表 |
@@ -189,7 +205,7 @@ POST /questions/{id}/answers/grade
 
 ```powershell
 pytest -q
-# 56 passed
+# 64 passed
 ```
 
 覆盖的关键边界：
@@ -204,6 +220,7 @@ pytest -q
 - 资料切片长度、中文检索、跨用户检索隔离
 - 模型返回值的结构化校验和来源约束（测试使用 Fake LLM）
 - StudyAgent 的工具调用轨迹、非法来源重试、跨用户隔离、运行上限和异常映射
+- LangGraph 暂停/恢复、接受入库、修订循环、取消、修订上限和跨 SQLite 连接恢复
 - 文本题答案不外泄、草稿引用片段归属校验、批改明细持久化和跨用户批改隔离
 
 ## 性能实测
@@ -223,13 +240,15 @@ pytest -q
 2. **邮箱唯一为什么靠数据库约束**：应用层“先查再插”有竞态，两个请求同时通过检查会插出两条；直接 `commit` 捕获 `IntegrityError` 转 409 才是原子的。
 3. **级联删除为什么必须在一个事务里**：任一关联表失败都要整体回滚，否则会留下孤儿数据。
 4. **JWT 无状态怎么登出**：服务端不存 session，登出由客户端丢弃 token；需要强制失效时再加黑名单或短过期 + refresh token。
+5. **LangGraph 状态为什么不直接放 ORM 对象**：checkpoint 必须可序列化，SQLAlchemy `Session` 不能进入状态；图里只放 `session_id`、草稿和来源，节点每次按 ID 重新查库。
+6. **业务表和 checkpoint 为什么分开存**：业务表负责用户可见的会话、草稿和事件；checkpointer 负责节点执行状态与恢复元数据，两者职责不同。
 
 ## 目录结构
 
 ```
 项目-学习助手/
 ├── app/                 # 应用代码
-├── tests/               # pytest（56 个用例）
+├── tests/               # pytest（64 个用例）
 ├── migrations/          # Alembic 迁移
 ├── docs/                # 表设计、评审记录、schema.sql
 ├── tools/               # bench_fk_index.py 等
@@ -243,9 +262,9 @@ pytest -q
 - [x] 用户查询接口的权限收敛（仅允许本人访问）
 - [x] 检索层：资料切片 + SQLite FTS5
 - [x] 结构化题目生成（带答案、rubric 和来源）
-- [x] PydanticAI 单轮受限 StudyAgent（工具调用 + 结构化输出 + 来源校验）
+- [x] PydanticAI 受限 StudyAgent（单次工具循环 + 结构化输出 + 来源校验）
 - [x] 基于 rubric 的文本题 AI 批改与评分明细持久化
-- [ ] 多轮学习会话状态和 LangGraph 状态机
+- [x] 多轮学习会话状态和 LangGraph 状态机（checkpoint + interrupt + 人工确认）
 - [ ] 向量检索与混合召回
 - [ ] 生产部署：PostgreSQL + Docker Compose
 
@@ -253,7 +272,7 @@ pytest -q
 
 1. `http://127.0.0.1:8000/ui/` 的工作台与资料答题页
 2. `http://127.0.0.1:8000/docs` 的 Swagger 首页
-3. `pytest -q` 的 `56 passed` 输出
+3. `pytest -q` 的 `64 passed` 输出
 4. `python tools/bench_fk_index.py` 的优化前后对比
 5. `docs/schema.sql` 的表关系图（dbdiagram.io 导入即可）
 

@@ -6,15 +6,15 @@
 
 ## 1. 30 秒项目介绍
 
-> 我做了一个多用户学习助手，后端是 FastAPI + SQLAlchemy + SQLite，前端用原生 JavaScript。资料会切片并用 FTS5 检索，PydanticAI StudyAgent 可以自主调用检索工具生成带答案、rubric 和引用来源的题目草稿，服务端校验来源后才允许入库；文本题作答后按 rubric 做 AI 批改并保存历史。项目有 JWT 鉴权、多用户隔离、Alembic 迁移、Nginx + systemd 部署和 56 个自动化测试。当前是单轮受限 Agent，多轮状态机是下一步。
+> 我做了一个多用户学习助手，后端是 FastAPI + SQLAlchemy + SQLite，前端用原生 JavaScript。资料会切片并用 FTS5 检索，PydanticAI StudyAgent 可以调用只读检索工具生成带答案、rubric 和引用来源的题目草稿；LangGraph 再把出题、人工确认和修订组织成可暂停、可恢复的受控会话。服务端校验来源后才允许入库，文本题作答后按 rubric 做 AI 批改并保存历史。项目有 JWT 鉴权、多用户隔离、Alembic 迁移、Nginx + systemd 部署和 64 个自动化测试。
 
 ## 2. 90 秒项目介绍
 
 1. **业务**：解决“计划、资料、出题、自测、复盘分散”的问题。
-2. **链路**：资料写入 → 切片 → FTS5 检索 → StudyAgent 调用检索工具 → 结构化草稿 → 来源校验 → 用户确认入库 → 作答 → rubric 批改 → 历史记录。
-3. **难点**：用户隔离、工具权限边界、检索片段约束、模型结构化输出、参考答案不下发、批改结果持久化。
-4. **工程**：SQLAlchemy + Alembic、PydanticAI、pytest + 内存 SQLite、Nginx + systemd 部署。
-5. **边界**：是单轮受限 Agent，不是多轮自主 Agent；向量检索、多轮会话和 PostgreSQL 生产化尚未完成。
+2. **链路**：资料写入 → 切片 → FTS5 检索 → StudyAgent 调用检索工具 → 结构化草稿 → 来源校验 → LangGraph 暂停等待确认 → 接受 / 修订 / 取消 → 作答 → rubric 批改 → 历史记录。
+3. **难点**：用户隔离、工具权限边界、检索片段约束、模型结构化输出、跨请求状态恢复、参考答案不下发、批改结果持久化。
+4. **工程**：SQLAlchemy + Alembic、PydanticAI + LangGraph、pytest + 内存 SQLite、Nginx + systemd 部署。
+5. **边界**：是受控多轮 Agent，流程由状态机和人工确认约束；不是开放域自主规划，也不是多 Agent 协作。向量检索和 PostgreSQL 生产化尚未完成。
 
 ## 3. 必背问答
 
@@ -24,7 +24,7 @@
 
 ### Q2：项目整体架构是什么？
 
-> FastAPI 入口挂多个 `APIRouter`，按 users、documents、questions、answers、plan_days、rag、study_agent 拆分。Pydantic 负责请求和响应校验，SQLAlchemy 2.0 负责 ORM，Alembic 管迁移，SQLite 存业务数据和 FTS5 索引；StudyAgent 通过 PydanticAI 调用检索工具并返回类型化草稿。UI 是原生 HTML/CSS/JS，与 API 同源。
+> FastAPI 入口挂多个 `APIRouter`，按 users、documents、questions、answers、plan_days、rag、study_agent、study_sessions 拆分。Pydantic 负责请求和响应校验，SQLAlchemy 2.0 负责 ORM，Alembic 管迁移，SQLite 存业务数据和 FTS5 索引；StudyAgent 通过 PydanticAI 调用检索工具并返回类型化草稿，LangGraph 用 `StateGraph` 编排草稿、暂停确认、修订和入库。UI 是原生 HTML/CSS/JS，与 API 同源。
 
 ### Q3：为什么选 FastAPI？
 
@@ -48,7 +48,7 @@
 
 ### Q8：表怎么设计？为什么用外键级联？
 
-> 7 张表：users、plan_days、newplan、documents、document_chunks、question、answer。users 关联计划和资料，资料关联切片和题目，题目关联答案。外键带 `ON DELETE CASCADE`，删除用户时关联数据在数据库层清理，避免孤儿数据。SQLite 默认不检查外键，所以每个连接执行 `PRAGMA foreign_keys=ON`。
+> 9 张业务表：users、plan_days、newplan、documents、document_chunks、question、answer、study_sessions、study_session_events。users 关联计划、资料和会话，资料关联切片、题目和会话，题目关联答案；会话关联事件，并在接受草稿后关联正式题。外键带 `ON DELETE CASCADE`，删除用户时关联数据在数据库层清理，避免孤儿数据；`question_id` 使用 `ON DELETE SET NULL`，保留会话历史。SQLite 默认不检查外键，所以每个连接执行 `PRAGMA foreign_keys=ON`。
 
 ### Q9：为什么要给外键建索引？
 
@@ -80,7 +80,7 @@
 
 ### Q16：测试怎么做的？为什么不用真实模型？
 
-> pytest 使用独立的内存 SQLite，通过 `dependency_overrides` 替换数据库；普通模型测试用 Fake LLM，Agent 测试用 PydanticAI `FunctionModel`，避免外部网络和随机性。56 个测试覆盖认证、跨用户隔离、输入边界、级联删除、中文检索、工具调用轨迹、非法来源重试、草稿来源校验、批改落库和完整闭环。真实模型只做少量人工冒烟测试。
+> pytest 使用独立的内存 SQLite，通过 `dependency_overrides` 替换数据库；普通模型测试用 Fake LLM，Agent 测试用 PydanticAI `FunctionModel`，LangGraph 测试用 `InMemorySaver` 和临时 SQLite checkpointer，避免外部网络和共享状态。64 个测试覆盖认证、跨用户隔离、输入边界、级联删除、中文检索、工具调用轨迹、非法来源重试、暂停恢复、接受/修订/取消、修订上限、跨连接恢复、草稿入库和批改落库。真实模型只做少量人工冒烟测试。
 
 ### Q17：怎么部署的？
 
@@ -92,32 +92,37 @@
 
 ### Q19：项目最大的难点是什么？
 
-> 不是调用模型，而是把模型放进可控的后端链路：用户隔离、只给相关片段、工具权限由 `RunContext` 注入、结构化输出、来源校验、参考答案不下发、草稿确认、批改落库和失败处理。下一步真正难的是多轮状态和评估，而不是再换一个模型。
+> 不是调用模型，而是把模型放进可控的后端链路：用户隔离、只给相关片段、工具权限由 `RunContext` 注入、结构化输出、来源校验、跨请求状态、人工确认、参考答案不下发、批改落库和失败处理。下一步真正难的是评估、失败恢复和上下文压缩，而不是再换一个模型。
 
 ### Q20：当前不足和下一步？
 
-> 已完成 RAG 出题、PydanticAI 单轮受限 StudyAgent、草稿入库、单轮 rubric 批改和部署。未完成多轮学习会话、跨请求状态恢复、向量检索、流式输出、HTTPS、AI 接口限流和 PostgreSQL 生产化。下一步先做 `study_sessions` 和 `session_events`，用 LangGraph 做最多 5 轮的状态机，记录工具调用、分数和薄弱点，再建立评估集。
+> 已完成 RAG 出题、PydanticAI 受限 StudyAgent、LangGraph 可暂停/恢复的学习会话、草稿入库、rubric 批改和部署。会话支持 accept / revise / cancel，最多 3 次生成、2 次修订，状态和事件落库。未完成向量检索、流式输出、HTTPS、AI 接口限流和 PostgreSQL 生产化。下一步是建立固定评估集，评估工具选择、引用正确率、任务完成率和失败恢复，而不是继续堆 Agent 框架。
 
 ### Q21：PydanticAI StudyAgent 具体怎么做的？
 
 > `StudyDeps` 里放数据库 Session、当前 `user_id` 和 `document_id`，模型只能通过 `RunContext` 拿到这些权限，工具参数里没有用户身份。`search_documents` 只查当前用户拥有的当前文档，并记录本轮真实返回的 chunk；输出类型是 `GeneratedQuestionDraft`，`output_validator` 再检查 `source_chunk_ids` 是否全部来自本轮检索，不合法就抛 `ModelRetry`。最后用 `UsageLimits` 限制 4 次请求、6 次工具调用，并设置 20 秒工具超时。
 
+### Q22：LangGraph 会话怎么保证可恢复、可控？
+
+> 图是 `prepare → draft → review(interrupt) → save/cancel/stop`。`review` 用 `interrupt` 暂停，路由用 `Command(resume={action, feedback})` 恢复；`AsyncSqliteSaver` 保存 thread checkpoint。业务状态、草稿和事件另存 `study_sessions` / `study_session_events`。图状态只放 `session_id`、草稿、来源和计数等可序列化数据，不放 SQLAlchemy Session 或 ORM 对象；节点每次按 ID 重新查库。`thread_id` 由服务端用会话 ID 生成，客户端不能指定；跨用户统一 404，重复恢复或非法状态返回 409。最多 3 次生成、2 次修订，测试覆盖跨 SQLite 连接恢复。
+
 ## 4. 简历数字怎么防守
 
 | 简历写法 | 面试时必须能解释 |
 |---|---|
-| 23 个 REST 操作 | 是方法+路径操作数，不是 23 张表 |
-| 7 张表 | users、plan_days、newplan、documents、document_chunks、question、answer |
+| 27 个 REST 操作 | 是方法+路径操作数，不是 27 张表 |
+| 9 张表 | users、plan_days、newplan、documents、document_chunks、question、answer、study_sessions、study_session_events |
 | 93× / 150× | 5 万用户、20 万计划的本地 SQLite benchmark；不是生产压测 |
-| 56 个测试 | 内存 SQLite + Fake LLM / PydanticAI FunctionModel；覆盖认证、隔离、检索、Agent、草稿、批改 |
-| PydanticAI StudyAgent | 单轮受限 Agent，能调用检索工具；不是多轮自主 Agent |
+| 64 个测试 | 内存 SQLite + Fake LLM / PydanticAI FunctionModel / LangGraph checkpointer；覆盖认证、隔离、检索、Agent、会话、草稿、批改 |
+| PydanticAI StudyAgent | 单次请求内可调用检索工具，不是开放域自主 Agent |
+| LangGraph 会话 | 受控多轮：暂停、恢复、接受、修订、取消；不是自主规划 |
 | AI 批改 | 单轮 rubric 反馈，不是正式考试评分 |
 | 云服务器部署 | Nginx + systemd + Uvicorn + SQLite，单机，不是高可用集群 |
 | PostgreSQL | 技术栈兼容方向，不是已经上线的数据库 |
 
 ## 5. 十句必须脱口而出的锚点
 
-1. **项目定位**：多用户学习助手，PydanticAI 受限 StudyAgent + RAG 出题 + 单轮 rubric 批改。
+1. **项目定位**：多用户学习助手，PydanticAI + LangGraph 受控 Agent + RAG 出题 + rubric 批改。
 2. **请求链路**：HTTP → APIRouter → Depends 认证 → Session → SQLite。
 3. **用户隔离**：user_id 来自 JWT，跨用户统一 404。
 4. **认证**：JWT 无状态，bcrypt 加盐，邮箱唯一靠数据库约束。
@@ -130,9 +135,9 @@
 
 ## 6. 千万别说
 
-- “我做了多轮自主 Agent。” → 当前是单轮受限 Agent，多轮状态机还没做。
+- “我做了多轮自主 Agent。” → 我做了受控多轮 Agent：LangGraph 管状态，人工确认后入库；没有开放域自主规划。
 - “AI 批改很准确。” → 是学习反馈，不是正式评分。
 - “用了 PostgreSQL。” → 当前线上是 SQLite。
 - “高可用、高并发。” → 单机 MVP，没有压测和集群。
 - “向量检索也做了。” → 没有。
-- “56 个测试覆盖所有情况。” → 覆盖关键边界，不等于全覆盖。
+- “64 个测试覆盖所有情况。” → 覆盖关键边界，不等于全覆盖。

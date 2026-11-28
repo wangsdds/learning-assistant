@@ -162,11 +162,11 @@
 
 ### 第 5–7 天：有状态学习会话
 
-- 建 `study_sessions` 和 `session_events`；
-- 状态机：`created → diagnosing → questioning → grading → deciding → completed`；
-- 最多 5 轮；
-- 每轮保存题目、答案、分数、薄弱点和下一步动作；
-- 刷新页面或重启服务后能继续。
+- 已建 `study_sessions` 和 `study_session_events`；
+- 状态机：`prepare → draft → review → save / cancel / stop`；
+- 最多 3 次生成、2 次修订；
+- `interrupt` 等待人工确认，`AsyncSqliteSaver` 保存 checkpoint；
+- 刷新页面或重启服务后能继续恢复。
 
 ### 第 8–9 天：评估
 

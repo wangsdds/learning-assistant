@@ -22,6 +22,7 @@ if [ ! -f "$APP_DIR/.env" ]; then
     cat > "$APP_DIR/.env" <<EOF
 SECRET_KEY=$secret
 DATABASE_URL=sqlite:////var/lib/learning-assistant/app.db
+STUDY_CHECKPOINT_DB=/var/lib/learning-assistant/study_checkpoints.db
 PYTHONUNBUFFERED=1
 EOF
     chown root:www-data "$APP_DIR/.env"

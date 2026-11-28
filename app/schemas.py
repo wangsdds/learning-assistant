@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """API 输出结构。把下面的 TODO 补完。"""
 import json
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field,field_validator, model_validator
@@ -254,6 +255,57 @@ class GeneratedQuestionOut(GeneratedQuestionDraft):
 class StudyAgentOut(GeneratedQuestionOut):
     tool_calls: int = Field(ge=0)
     steps: int = Field(ge=1)
+
+
+StudySessionStatus = Literal[
+    "created",
+    "running",
+    "waiting_user",
+    "completed",
+    "cancelled",
+    "failed",
+]
+
+
+class StudySessionCreate(QuestionGenerationRequest):
+    pass
+
+
+class StudySessionDecision(BaseModel):
+    action: Literal["accept", "revise", "cancel"]
+    feedback: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("feedback")
+    @classmethod
+    def normalize_feedback(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @model_validator(mode="after")
+    def require_feedback_for_revision(self):
+        if self.action == "revise" and not self.feedback:
+            raise ValueError("feedback is required when action is revise")
+        return self
+
+
+class StudySessionOut(BaseModel):
+    id: int
+    document_id: int
+    focus: str | None
+    status: StudySessionStatus
+    step_count: int = Field(ge=0)
+    revision_count: int = Field(ge=0)
+    draft: GeneratedQuestionDraft | None = None
+    sources: list[ChunkSearchResult] = Field(default_factory=list)
+    model: str | None = None
+    tool_calls: int = Field(default=0, ge=0)
+    agent_steps: int = Field(default=0, ge=0)
+    question_id: int | None = None
+    error: str | None = None
+    created_at: datetime
+    updated_at: datetime
 
 
 class QuestionDraftCreate(GeneratedQuestionDraft):

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ORM 模型：把 docs/schema.sql 的 6 张表翻译成 SQLAlchemy 2.0 的写法。
+"""ORM 模型：把 docs/schema.sql 的业务表翻译成 SQLAlchemy 2.0 的写法。
 
 写法参考（一张跟你项目无关的示例表，照这个风格写你自己的）：
 
@@ -15,7 +15,8 @@
         name: Mapped[str] = mapped_column(String(50), unique=True)
         created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
-要写的 6 张表（列名/类型/约束以 docs/schema.sql 为准，不要自己发明）：
+基础表：users / plan_days / newplan / documents / question / answer。
+检索与会话扩展表：document_chunks / study_sessions / study_session_events。
     users / plan_days / newplan / documents / question / answer
 
 三条硬要求：
@@ -92,4 +93,42 @@ class Answer(Base):
     owner_id:Mapped[int]=mapped_column(ForeignKey("users.user_id",ondelete="CASCADE"),index=True)
 
 
-    
+class StudySession(Base):
+    __tablename__="study_sessions"
+    __table_args__=(
+        CheckConstraint(
+            "status IN ('created','running','waiting_user','completed','cancelled','failed')",
+            name="chk_study_sessions_status",
+        ),
+    )
+    id:Mapped[int]=mapped_column(primary_key=True)
+    user_id:Mapped[int]=mapped_column(ForeignKey("users.user_id",ondelete="CASCADE"),index=True)
+    document_id:Mapped[int]=mapped_column(ForeignKey("documents.id",ondelete="CASCADE"),index=True)
+    focus:Mapped[str|None]=mapped_column(Text)
+    status:Mapped[str]=mapped_column(String(24),default="created",server_default="created")
+    step_count:Mapped[int]=mapped_column(default=0,server_default="0")
+    revision_count:Mapped[int]=mapped_column(default=0,server_default="0")
+    draft_json:Mapped[str|None]=mapped_column(Text)
+    question_id:Mapped[int|None]=mapped_column(
+        ForeignKey("question.id",ondelete="SET NULL"),
+        index=True,
+    )
+    error:Mapped[str|None]=mapped_column(Text)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+    updated_at:Mapped[datetime]=mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+    )
+
+
+class StudySessionEvent(Base):
+    __tablename__="study_session_events"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    session_id:Mapped[int]=mapped_column(
+        ForeignKey("study_sessions.id",ondelete="CASCADE"),
+        index=True,
+    )
+    event_type:Mapped[str]=mapped_column(String(40))
+    payload_json:Mapped[str|None]=mapped_column(Text)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)

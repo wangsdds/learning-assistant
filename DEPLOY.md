@@ -12,6 +12,7 @@
    Uvicorn + FastAPI
         ↓
   SQLite (/var/lib/learning-assistant/app.db)
+        └── LangGraph checkpoint (/var/lib/learning-assistant/study_checkpoints.db)
 ```
 
 ## 首次部署
@@ -65,6 +66,8 @@ LLM_MODEL=gpt-4o-mini
 
 修改后执行 `systemctl restart learning-assistant`。未配置密钥时，手工建题和答题功能仍可用，智能出题接口会返回 503。
 
+LangGraph 会话状态默认写到业务库同目录；也可以通过 `STUDY_CHECKPOINT_DB` 指定独立路径。部署时必须保证运行用户可写该目录。
+
 ## 更新
 
 上传新代码后：
@@ -89,5 +92,6 @@ sudo tail -f /var/log/nginx/error.log
 - 不要把 `.env` 提交到 Git
 - `SECRET_KEY` 必须使用随机值，不能沿用开发默认值
 - 当前使用 SQLite，适合 MVP 演示；后续可切 PostgreSQL
+- 备份时同时保留 `app.db` 和 `study_checkpoints.db`，否则人工确认中的会话无法恢复
 - 资料全文检索依赖 SQLite FTS5；切换 PostgreSQL 后会使用词项回退，向量检索属于后续阶段
 - 阿里云安全组需放行 `80/443`，SSH `22` 建议只对自己 IP 开放

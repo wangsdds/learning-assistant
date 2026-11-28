@@ -89,3 +89,35 @@ CREATE table answer(
     Foreign key(que_id) REFERENCES question(id)on delete cascade,
     foreign key(owner_id) references users(user_id)on delete cascade
 );
+--表7 学习会话/保存 LangGraph 可暂停、可恢复的出题状态
+CREATE TABLE study_sessions(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    document_id INTEGER NOT NULL,
+    focus TEXT,
+    status TEXT NOT NULL DEFAULT 'created'
+        CHECK (status IN ('created','running','waiting_user','completed','cancelled','failed')),
+    step_count INTEGER NOT NULL DEFAULT 0,
+    revision_count INTEGER NOT NULL DEFAULT 0,
+    draft_json TEXT,
+    question_id INTEGER,
+    error TEXT,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE,
+    FOREIGN KEY(question_id) REFERENCES question(id) ON DELETE SET NULL
+);
+CREATE INDEX ix_study_sessions_user_id ON study_sessions(user_id);
+CREATE INDEX ix_study_sessions_document_id ON study_sessions(document_id);
+CREATE INDEX ix_study_sessions_question_id ON study_sessions(question_id);
+--表8 会话事件/记录草稿生成、接受、修订、取消等操作轨迹
+CREATE TABLE study_session_events(
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT,
+    created_at DATETIME NOT NULL,
+    FOREIGN KEY(session_id) REFERENCES study_sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX ix_study_session_events_session_id ON study_session_events(session_id);

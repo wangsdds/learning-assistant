@@ -13,6 +13,7 @@ from app.routers import (
     questions,
     rag,
     study_agent,
+    study_sessions,
     users,
 )
 
@@ -31,6 +32,7 @@ app.include_router(plan_days.router)
 app.include_router(users.router)
 app.include_router(rag.router)
 app.include_router(study_agent.router)
+app.include_router(study_sessions.router)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 app.mount("/ui", StaticFiles(directory=BASE_DIR / "static" / "ui", html=True), name="ui")
 
