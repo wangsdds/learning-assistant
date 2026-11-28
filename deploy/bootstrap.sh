@@ -3,19 +3,40 @@ set -euo pipefail
 
 APP_DIR=/opt/learning-assistant
 DATA_DIR=/var/lib/learning-assistant
+UV_PYTHON_DIR=/opt/uv-python
+PYTHON_VERSION=3.13
 
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip nginx
+DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip curl nginx
 
 mkdir -p "$APP_DIR" "$DATA_DIR"
 chown -R www-data:www-data "$DATA_DIR"
 
-if [ ! -x "$APP_DIR/.venv/bin/python" ]; then
-    python3 -m venv "$APP_DIR/.venv"
+if ! command -v uv >/dev/null 2>&1; then
+    if [ ! -x "$APP_DIR/.uv-bootstrap/bin/uv" ]; then
+        python3 -m venv "$APP_DIR/.uv-bootstrap"
+        "$APP_DIR/.uv-bootstrap/bin/pip" install --upgrade pip
+        "$APP_DIR/.uv-bootstrap/bin/pip" install uv
+    fi
+    UV_BIN="$APP_DIR/.uv-bootstrap/bin/uv"
+else
+    UV_BIN="$(command -v uv)"
 fi
 
-"$APP_DIR/.venv/bin/pip" install --upgrade pip
-"$APP_DIR/.venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+mkdir -p "$UV_PYTHON_DIR"
+UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" "$UV_BIN" python install "$PYTHON_VERSION"
+
+if [ -x "$APP_DIR/.venv/bin/python" ] && ! "$APP_DIR/.venv/bin/python" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"; then
+    mv "$APP_DIR/.venv" "$APP_DIR/.venv.old-$(date +%Y%m%d%H%M%S)"
+fi
+
+if [ ! -x "$APP_DIR/.venv/bin/python" ]; then
+    UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" "$UV_BIN" venv --python "$PYTHON_VERSION" "$APP_DIR/.venv"
+fi
+
+UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" "$UV_BIN" pip install \
+    --python "$APP_DIR/.venv/bin/python" \
+    -r "$APP_DIR/requirements.txt"
 
 if [ ! -f "$APP_DIR/.env" ]; then
     secret=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')

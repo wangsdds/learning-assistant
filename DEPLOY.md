@@ -2,6 +2,8 @@
 
 目标服务器：`your-server-ip-or-domain`（部署时替换为实际地址）
 
+运行环境要求 **Python 3.13**。Ubuntu 22.04 自带的 Python 3.10 无法安装 PydanticAI 2.75（要求 Python >= 3.11），因此 `bootstrap.sh` 使用 uv 安装独立的 Python 3.13，不替换系统 Python。
+
 ## 架构
 
 ```text
@@ -26,7 +28,8 @@ sudo bash deploy/bootstrap.sh
 脚本会完成：
 
 - 安装 Python、venv、Nginx
-- 创建虚拟环境并安装依赖
+- 通过 `uv` 安装 Python 3.13，并创建项目虚拟环境
+- 安装依赖
 - 生成 `.env` 和随机 `SECRET_KEY`
 - 在 `/var/lib/learning-assistant/app.db` 执行 Alembic 迁移
 - 安装并启动 systemd 服务
@@ -74,9 +77,44 @@ LangGraph 会话状态默认写到业务库同目录；也可以通过 `STUDY_CH
 
 ```bash
 cd /opt/learning-assistant
-sudo -u www-data env $(cat .env | xargs) .venv/bin/alembic upgrade head
+set -a
+. ./.env
+set +a
+.venv/bin/python -m alembic upgrade head
 sudo systemctl restart learning-assistant
 sudo systemctl reload nginx
+```
+
+## Python 3.10 升级到 3.13
+
+如果服务器仍在使用 Python 3.10：
+
+```bash
+cd /opt/learning-assistant
+sudo systemctl stop learning-assistant
+
+tar czf /var/backups/learning-assistant/app-code-before-python313.tar.gz \
+  --exclude=.venv --exclude=.env -C /opt/learning-assistant .
+cp -a /var/lib/learning-assistant/app.db \
+  /var/backups/learning-assistant/app.db-before-python313
+
+python3 -m venv .uv-bootstrap
+.uv-bootstrap/bin/pip install uv
+UV_PYTHON_INSTALL_DIR=/opt/uv-python .uv-bootstrap/bin/uv python install 3.13
+UV_PYTHON_INSTALL_DIR=/opt/uv-python .uv-bootstrap/bin/uv venv \
+  --python 3.13 .venv313
+UV_PYTHON_INSTALL_DIR=/opt/uv-python .uv-bootstrap/bin/uv pip install \
+  --python .venv313/bin/python -r requirements.txt
+
+# 不要直接把 .venv313 改名为 .venv，console script 的 shebang 会失效
+mv .venv .venv310-backup-$(date +%Y%m%d)
+ln -s .venv313 .venv
+
+set -a
+. ./.env
+set +a
+.venv/bin/python -m alembic upgrade head
+sudo systemctl start learning-assistant
 ```
 
 ## 日志
